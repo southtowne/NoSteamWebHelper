@@ -1,4 +1,3 @@
-// need Win10 or the power throttling and memory priority calls below won't even be declared
 #define _WIN32_WINNT 0x0A00
 
 #include <windows.h>
@@ -6,343 +5,625 @@
 #include <winternl.h>
 
 #define MAX_HELPERS 64
+#define MENU_COMMAND_ON 1
+#define MENU_COMMAND_OFF 2
 
-static DWORD WINAPI ThreadProc(LPVOID lpParameter);
-
-static LRESULT CALLBACK WndProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam)
+void *memset(void *dst, int value, size_t count)
 {
-    static NOTIFYICONDATAW _ = {.cbSize = sizeof(NOTIFYICONDATAW),
-                                .uCallbackMessage = WM_USER,
-                                .uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP,
-                                .szTip = L"Steam WebHelper"};
-    static UINT $ = WM_NULL;
+    unsigned char *p = dst;
+    while (count--)
+        *p++ = (unsigned char)value;
+    return dst;
+}
+
+void *memcpy(void *dst, const void *src, size_t count)
+{
+    unsigned char *d = dst;
+    const unsigned char *s = src;
+    while (count--)
+        *d++ = *s++;
+    return dst;
+}
+
+void *memmove(void *dst, const void *src, size_t count)
+{
+    unsigned char *d = dst;
+    const unsigned char *s = src;
+    if (d < s)
+        while (count--)
+            *d++ = *s++;
+    else
+    {
+        d += count;
+        s += count;
+        while (count--)
+            *--d = *--s;
+    }
+    return dst;
+}
+
+static DWORD WINAPI RunTrayWindow(LPVOID lpParameter);
+static DWORD WINAPI InitializeEventMonitoring(LPVOID lpParameter);
+
+static LRESULT CALLBACK TrayWindowProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam)
+{
+    static NOTIFYICONDATAW trayIcon = {
+        .cbSize = sizeof(NOTIFYICONDATAW),
+        .uCallbackMessage = WM_USER,
+        .uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP,
+        .szTip = L"Steam WebHelper"
+    };
+    static UINT taskbarCreatedMessage = WM_NULL;
 
     switch (uMsg)
     {
     case WM_CREATE:
-        // explorer.exe can restart (crash, user kills it, whatever) and wipes the tray, so
-        // we listen for the broadcast it sends after coming back and re-add our icon
-        $ = RegisterWindowMessageW(L"TaskbarCreated");
-        _.hWnd = hWnd;
-        _.hIcon = LoadIconW(NULL, IDI_APPLICATION);
-        Shell_NotifyIconW(NIM_ADD, &_);
+        taskbarCreatedMessage = RegisterWindowMessageW(L"TaskbarCreated");
+        trayIcon.hWnd = hWnd;
+        trayIcon.hIcon = LoadIconW(NULL, IDI_APPLICATION);
+        Shell_NotifyIconW(NIM_ADD, &trayIcon);
         break;
 
     case WM_USER:
         if (lParam == WM_RBUTTONDOWN)
         {
-            HMENU hMenu = CreatePopupMenu();
-            AppendMenuW(hMenu, MF_STRING, FALSE, L"On");
-            AppendMenuW(hMenu, MF_STRING, TRUE, L"Off");
+            HMENU menu = CreatePopupMenu();
+            AppendMenuW(menu, MF_STRING, MENU_COMMAND_ON, L"On");
+            AppendMenuW(menu, MF_STRING, MENU_COMMAND_OFF, L"Off");
             SetForegroundWindow(hWnd);
 
-            POINT _ = {};
-            GetCursorPos(&_);
-            RegSetKeyValueW(
-                HKEY_CURRENT_USER, L"SOFTWARE\\Valve\\Steam", L"RunningAppID", REG_DWORD,
-                &((DWORD){TrackPopupMenu(hMenu, TPM_LEFTALIGN | TPM_TOPALIGN | TPM_LEFTBUTTON | TPM_RETURNCMD, _.x, _.y,
-                                         0, hWnd, NULL)
-                              ? TRUE
-                              : FALSE}),
-                sizeof(DWORD));
+            POINT cursor = {0};
+            GetCursorPos(&cursor);
 
-            DestroyMenu(hMenu);
+            DWORD selection = TrackPopupMenu(
+                menu,
+                TPM_LEFTALIGN | TPM_TOPALIGN | TPM_LEFTBUTTON | TPM_RETURNCMD,
+                cursor.x,
+                cursor.y,
+                0,
+                hWnd,
+                NULL
+            );
+
+            if (selection == MENU_COMMAND_ON || selection == MENU_COMMAND_OFF)
+            {
+                DWORD runningAppId = selection == MENU_COMMAND_ON ? TRUE : FALSE;
+                RegSetKeyValueW(
+                    HKEY_CURRENT_USER,
+                    L"SOFTWARE\\Valve\\Steam",
+                    L"RunningAppID",
+                    REG_DWORD,
+                    &runningAppId,
+                    sizeof(runningAppId)
+                );
+            }
+
+            DestroyMenu(menu);
         }
         break;
 
     default:
-        if (uMsg == $)
-            Shell_NotifyIconW(NIM_ADD, &_);
+        if (uMsg == taskbarCreatedMessage)
+            Shell_NotifyIconW(NIM_ADD, &trayIcon);
         break;
     }
     return DefWindowProcW(hWnd, uMsg, wParam, lParam);
 }
 
-// two builds come out of this one file. the default just deprioritizes and trims webhelper
-// while a game is running (overlay keeps working), this build just kills it outright instead.
-// pick whichever you actually want at compile time with -DKILL_MODE, there's no runtime switch
 #ifdef KILL_MODE
 
-static VOID Park(HANDLE hProcess)
+static VOID ThrottleSteamHelper(HANDLE process)
 {
-    TerminateProcess(hProcess, EXIT_SUCCESS);
+    TerminateProcess(process, EXIT_SUCCESS);
 }
 
-static VOID Unpark(HANDLE hProcess)
+static VOID RestoreSteamHelper(HANDLE process)
 {
-    // nothing to restore, the process is dead. steam spawns a fresh one when it needs it
-    (VOID)hProcess;
+    (VOID)process;
 }
 
 #else
 
-static VOID Park(HANDLE hProcess)
+static VOID ThrottleSteamHelper(HANDLE process)
 {
-    SetPriorityClass(hProcess, BELOW_NORMAL_PRIORITY_CLASS);
-    SetProcessInformation(hProcess, ProcessPowerThrottling,
-                           &((PROCESS_POWER_THROTTLING_STATE){PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-                                                               PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
-                                                               PROCESS_POWER_THROTTLING_EXECUTION_SPEED}),
-                           sizeof(PROCESS_POWER_THROTTLING_STATE));
-    SetProcessInformation(hProcess, ProcessMemoryPriority, &((MEMORY_PRIORITY_INFORMATION){MEMORY_PRIORITY_VERY_LOW}),
-                           sizeof(MEMORY_PRIORITY_INFORMATION));
-    SetProcessWorkingSetSize(hProcess, (SIZE_T)-1, (SIZE_T)-1);
+    const PROCESS_POWER_THROTTLING_STATE powerThrottling = {
+        .Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        .ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+        .StateMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED
+    };
+
+    const MEMORY_PRIORITY_INFORMATION memoryPriority = {
+        .MemoryPriority = MEMORY_PRIORITY_VERY_LOW
+    };
+
+    SetPriorityClass(process, BELOW_NORMAL_PRIORITY_CLASS);
+
+    SetProcessInformation(
+        process,
+        ProcessPowerThrottling,
+        (PVOID)&powerThrottling,
+        sizeof(powerThrottling)
+    );
+
+    SetProcessInformation(
+        process,
+        ProcessMemoryPriority,
+        (PVOID)&memoryPriority,
+        sizeof(memoryPriority)
+    );
+
+    SetProcessWorkingSetSize(
+        process,
+        (SIZE_T)-1,
+        (SIZE_T)-1
+    );
 }
 
-static VOID Unpark(HANDLE hProcess)
+static VOID RestoreSteamHelper(HANDLE process)
 {
-    // webhelper always starts out normal priority with throttling off, so we can just hardcode
-    // the restore instead of having to remember what it was before we touched it
-    SetPriorityClass(hProcess, NORMAL_PRIORITY_CLASS);
-    SetProcessInformation(hProcess, ProcessPowerThrottling,
-                           &((PROCESS_POWER_THROTTLING_STATE){PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-                                                               PROCESS_POWER_THROTTLING_EXECUTION_SPEED, 0}),
-                           sizeof(PROCESS_POWER_THROTTLING_STATE));
-    SetProcessInformation(hProcess, ProcessMemoryPriority, &((MEMORY_PRIORITY_INFORMATION){MEMORY_PRIORITY_NORMAL}),
-                           sizeof(MEMORY_PRIORITY_INFORMATION));
+    const PROCESS_POWER_THROTTLING_STATE powerThrottling = {
+        .Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        .ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+        .StateMask = 0
+    };
+
+    const MEMORY_PRIORITY_INFORMATION memoryPriority = {
+        .MemoryPriority = MEMORY_PRIORITY_NORMAL
+    };
+
+    SetPriorityClass(process, NORMAL_PRIORITY_CLASS);
+
+    SetProcessInformation(
+        process,
+        ProcessPowerThrottling,
+        (PVOID)&powerThrottling,
+        sizeof(powerThrottling)
+    );
+
+    SetProcessInformation(
+        process,
+        ProcessMemoryPriority,
+        (PVOID)&memoryPriority,
+        sizeof(memoryPriority)
+    );
 }
 
 #endif
 
-// snapshots every steamwebhelper.exe descended from steam.exe right now and parks each one.
-// returns how many it opened into hOut, caller closes those handles whenever it's done with
-// them. called every time MonitorProc sees the app is running, not just the first time, so
-// it also doubles as the re-sweep that catches anything steam brings back later
-static DWORD ParkDescendants(HANDLE *hOut)
+#define OVERLAY_FILES 2
+
+static const WCHAR *const g_overlayFiles[OVERLAY_FILES] = {
+    L"GameOverlayRenderer.dll",
+    L"GameOverlayRenderer64.dll"
+};
+static volatile LONG g_overlayFilesMoved[OVERLAY_FILES];
+static volatile LONG g_overlayWorkerStarted;
+static volatile LONG g_trayThreadStarted;
+static volatile LONG g_monitorThreadStarted;
+
+static BOOL BuildOverlayPath(WCHAR *destination, DWORD capacity, const WCHAR *fileName)
 {
-    WTS_PROCESS_INFOW *pProcessInfo = {};
-    DWORD $ = {};
-    WTSEnumerateProcessesW(WTS_CURRENT_SERVER_HANDLE, 0, 1, &pProcessInfo, &$);
+    WCHAR modulePath[MAX_PATH];
+    DWORD moduleLength = GetModuleFileNameW(NULL, modulePath, MAX_PATH);
+    if (!moduleLength || moduleLength >= MAX_PATH)
+        return FALSE;
 
-    DWORD pid[MAX_HELPERS], parent[MAX_HELPERS], n = 0;
-    for (DWORD i = {}; i < $ && n < MAX_HELPERS; i++)
-        if (CompareStringOrdinal(pProcessInfo[i].pProcessName, -1, L"steamwebhelper.exe", -1, TRUE) == CSTR_EQUAL)
-        {
-            HANDLE hProcess = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pProcessInfo[i].ProcessId);
-            PROCESS_BASIC_INFORMATION pbi = {};
-            NtQueryInformationProcess(hProcess, ProcessBasicInformation, &pbi, sizeof(pbi), NULL);
-            CloseHandle(hProcess);
+    DWORD directoryLength = moduleLength;
+    while (directoryLength && modulePath[directoryLength - 1] != L'\\')
+        directoryLength--;
+    if (!directoryLength)
+        return FALSE;
 
-            pid[n] = pProcessInfo[i].ProcessId;
-            parent[n] = (DWORD)pbi.InheritedFromUniqueProcessId;
-            n++;
-        }
-    WTSFreeMemory(pProcessInfo);
+    DWORD fileNameLength = 0;
+    while (fileName[fileNameLength])
+        fileNameLength++;
 
-    // not every webhelper process is a direct child of steam.exe, some are spawned by other
-    // webhelper processes (sandboxed renderers and the like), so we walk the whole chain
-    // instead of just checking the immediate parent. n is small (a handful of processes), so
-    // the extra passes here cost nothing
-    BOOL rooted[MAX_HELPERS] = {};
-    for (DWORD i = {}; i < n; i++)
-        rooted[i] = parent[i] == GetCurrentProcessId();
-    for (DWORD pass = {}; pass < n; pass++)
-        for (DWORD i = {}; i < n; i++)
-            if (!rooted[i])
-                for (DWORD j = {}; j < n; j++)
-                    if (rooted[j] && parent[i] == pid[j])
-                        rooted[i] = TRUE;
+    if (directoryLength + fileNameLength + 1 > capacity)
+        return FALSE;
 
-    DWORD cParked = 0;
-    for (DWORD i = {}; i < n && cParked < MAX_HELPERS; i++)
-        if (rooted[i])
-        {
-            // PROCESS_TERMINATE is only used by the kill mode build, harmless to request it
-            // here too since this file is shared between both builds
-            HANDLE hProcess = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_INFORMATION |
-                                               PROCESS_SET_QUOTA | PROCESS_TERMINATE,
-                                           FALSE, pid[i]);
-            if (hProcess)
-            {
-                Park(hProcess);
-                hOut[cParked++] = hProcess;
-            }
-        }
-    return cParked;
+    for (DWORD index = 0; index < directoryLength; index++)
+        destination[index] = modulePath[index];
+    for (DWORD index = 0; index < fileNameLength; index++)
+        destination[directoryLength + index] = fileName[index];
+    destination[directoryLength + fileNameLength] = 0;
+
+    return TRUE;
 }
 
-// this used to be the tail end of WinEventProc itself, blocking forever inside the raw hook
-// callback. that's the kind of thing that can blow the stack if steam ever re-enters the
-// callback for another matching window while the first call is still parked in here (the
-// upstream NoSteamWebHelper fork hit exactly this crash on newer steam builds), so now it's
-// its own thread and WinEventProc just kicks it off and returns right away
-static DWORD WINAPI MonitorProc(LPVOID lpParameter)
+static BOOL BuildOverlayBackupPath(WCHAR *destination, DWORD capacity, const WCHAR *sourcePath)
+{
+    static const WCHAR suffix[] = L".nswoff";
+    DWORD sourceLength = 0;
+    DWORD suffixLength = 0;
+
+    while (sourcePath[sourceLength])
+        sourceLength++;
+    while (suffix[suffixLength])
+        suffixLength++;
+
+    if (sourceLength + suffixLength + 1 > capacity)
+        return FALSE;
+
+    for (DWORD index = 0; index < sourceLength; index++)
+        destination[index] = sourcePath[index];
+    for (DWORD index = 0; index < suffixLength; index++)
+        destination[sourceLength + index] = suffix[index];
+    destination[sourceLength + suffixLength] = 0;
+
+    return TRUE;
+}
+
+static VOID DisableSteamOverlay(VOID)
+{
+    for (DWORD index = 0; index < OVERLAY_FILES; index++)
+    {
+        WCHAR overlayPath[MAX_PATH];
+        WCHAR backupPath[MAX_PATH];
+
+        if (!BuildOverlayPath(overlayPath, MAX_PATH, g_overlayFiles[index]))
+            continue;
+        if (!BuildOverlayBackupPath(backupPath, MAX_PATH, overlayPath))
+            continue;
+
+        if (MoveFileW(overlayPath, backupPath))
+        {
+            InterlockedExchange(&g_overlayFilesMoved[index], TRUE);
+            continue;
+        }
+
+        if (GetFileAttributesW(overlayPath) == INVALID_FILE_ATTRIBUTES &&
+            GetFileAttributesW(backupPath) != INVALID_FILE_ATTRIBUTES)
+            InterlockedExchange(&g_overlayFilesMoved[index], TRUE);
+    }
+}
+
+static VOID RestoreSteamOverlay(VOID)
+{
+    for (DWORD index = 0; index < OVERLAY_FILES; index++)
+    {
+        if (!g_overlayFilesMoved[index])
+            continue;
+
+        WCHAR overlayPath[MAX_PATH];
+        WCHAR backupPath[MAX_PATH];
+
+        if (!BuildOverlayPath(overlayPath, MAX_PATH, g_overlayFiles[index]))
+            continue;
+        if (!BuildOverlayBackupPath(backupPath, MAX_PATH, overlayPath))
+            continue;
+
+        if (MoveFileW(backupPath, overlayPath))
+            InterlockedExchange(&g_overlayFilesMoved[index], FALSE);
+    }
+}
+
+static DWORD WINAPI DisableSteamOverlayWorker(LPVOID lpParameter)
+{
+    (VOID)lpParameter;
+    DisableSteamOverlay();
+    return EXIT_SUCCESS;
+}
+
+static DWORD ThrottleSteamHelpers(HANDLE *throttledProcesses)
+{
+    WTS_PROCESS_INFOW *processInformation = NULL;
+    DWORD processCount = 0;
+
+    if (!WTSEnumerateProcessesW(WTS_CURRENT_SERVER_HANDLE, 0, 1, &processInformation, &processCount))
+        return 0;
+
+    DWORD processIds[MAX_HELPERS] = {0};
+    DWORD parentProcessIds[MAX_HELPERS] = {0};
+    DWORD helperCount = 0;
+
+    for (DWORD index = 0; index < processCount && helperCount < MAX_HELPERS; index++)
+    {
+        if (CompareStringOrdinal(processInformation[index].pProcessName, -1, L"steamwebhelper.exe", -1, TRUE) != CSTR_EQUAL)
+            continue;
+
+        HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, processInformation[index].ProcessId);
+        if (!process)
+            continue;
+
+        PROCESS_BASIC_INFORMATION basicInformation = {0};
+        NTSTATUS status = NtQueryInformationProcess(process, ProcessBasicInformation, &basicInformation, sizeof(basicInformation), NULL);
+        CloseHandle(process);
+
+        if (status != 0)
+            continue;
+
+        processIds[helperCount] = processInformation[index].ProcessId;
+        parentProcessIds[helperCount] = (DWORD)basicInformation.InheritedFromUniqueProcessId;
+        helperCount++;
+    }
+
+    WTSFreeMemory(processInformation);
+
+    BOOL belongsToSteam[MAX_HELPERS] = {0};
+    for (DWORD index = 0; index < helperCount; index++)
+        belongsToSteam[index] = parentProcessIds[index] == GetCurrentProcessId();
+
+    for (DWORD pass = 0; pass < helperCount; pass++)
+    {
+        for (DWORD index = 0; index < helperCount; index++)
+        {
+            if (belongsToSteam[index])
+                continue;
+
+            for (DWORD parentIndex = 0; parentIndex < helperCount; parentIndex++)
+            {
+                if (!belongsToSteam[parentIndex])
+                    continue;
+
+                if (parentProcessIds[index] == processIds[parentIndex])
+                {
+                    belongsToSteam[index] = TRUE;
+                    break;
+                }
+            }
+        }
+    }
+
+    DWORD throttledProcessCount = 0;
+    for (DWORD index = 0; index < helperCount && throttledProcessCount < MAX_HELPERS; index++)
+    {
+        if (!belongsToSteam[index])
+            continue;
+
+        // PROCESS_TERMINATE is only used by the kill mode build
+#ifdef KILL_MODE
+        const DWORD access = PROCESS_TERMINATE;
+#else
+        const DWORD access = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_INFORMATION | PROCESS_SET_QUOTA;
+#endif
+        HANDLE process = OpenProcess(access, FALSE, processIds[index]);
+
+        if (!process)
+            continue;
+
+        ThrottleSteamHelper(process);
+        throttledProcesses[throttledProcessCount++] = process;
+    }
+
+    return throttledProcessCount;
+}
+
+static DWORD WINAPI MonitorSteamState(LPVOID lpParameter)
 {
 #ifdef KILL_MODE
-    // killing webhelper alone doesn't stick: steam's own self-healing notices it's gone and
-    // relaunches it within a couple seconds, with no registry write we can catch to react to.
-    // that self-healing runs on steam's main thread, the same one that owns the window
-    // WinEventProc fired for, so suspending it (same as the original project did) stops steam
-    // from ever noticing webhelper died at all. this is the one place park mode and kill mode
-    // genuinely can't both get what they want: staying dead requires freezing this thread,
-    // which is the same thing that made the original project's steam window hang. acceptable
-    // trade here specifically because kill mode is for people who don't use the overlay or
-    // touch steam's window while gaming anyway
-    HANDLE hThread = OpenThread(THREAD_SUSPEND_RESUME, FALSE, (DWORD)(ULONG_PTR)lpParameter);
+    HANDLE steamThread = OpenThread(THREAD_SUSPEND_RESUME, FALSE, (DWORD)(ULONG_PTR)lpParameter);
 #else
     (VOID)lpParameter;
 #endif
 
-    HANDLE hParked[MAX_HELPERS] = {};
-    DWORD cParked = 0;
-    BOOL bParked = FALSE;
+    HANDLE throttledProcesses[MAX_HELPERS] = {0};
+    DWORD throttledProcessCount = 0;
+    BOOL helpersThrottled = FALSE;
 
 #ifndef KILL_MODE
-    // park mode only needs to notice park mode isn't a fight against steam the way kill mode
-    // is, so there's nothing undoing our work on its own. but with nothing retrimming while
-    // parked, a parked process's memory just creeps back up over a long session with no
-    // registry write to wake us and catch it. this event lets RegNotifyChangeKeyValue be
-    // waited on with a timeout, so there's always somewhere to retrim periodically even when
-    // nothing's actually changed
-    HANDLE hEvent = CreateEventW(NULL, FALSE, FALSE, NULL);
+    HANDLE changeEvent = CreateEventW(NULL, FALSE, FALSE, NULL);
 #endif
 
-    // the inner loop below used to just end the whole thread for good the moment
-    // RegNotifyChangeKeyValue returned an error, trusting it to never do that. it does: a
-    // real test showed watching stop dead after exactly one successful kill, mid game, with
-    // no way to recover short of restarting steam. this outer loop means a watch that goes
-    // bad just gets reopened and restarted instead of silently giving up for the rest of the
-    // session
     for (;;)
     {
-        HKEY hKey = NULL;
-        if (RegOpenKeyExW(HKEY_CURRENT_USER, L"SOFTWARE\\Valve\\Steam", REG_OPTION_NON_VOLATILE,
-                           KEY_NOTIFY | KEY_QUERY_VALUE, &hKey) != ERROR_SUCCESS)
+        HKEY steamKey = NULL;
+        if (RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                L"SOFTWARE\\Valve\\Steam",
+                REG_OPTION_NON_VOLATILE,
+                KEY_NOTIFY | KEY_QUERY_VALUE,
+                &steamKey
+            ) != ERROR_SUCCESS)
         {
             Sleep(1000);
             continue;
         }
 
 #ifdef KILL_MODE
-        while (!RegNotifyChangeKeyValue(hKey, FALSE, REG_NOTIFY_CHANGE_LAST_SET, NULL, FALSE))
+        while (!RegNotifyChangeKeyValue(steamKey, FALSE, REG_NOTIFY_CHANGE_LAST_SET, NULL, FALSE))
         {
 #else
         for (;;)
         {
-            if (RegNotifyChangeKeyValue(hKey, FALSE, REG_NOTIFY_CHANGE_LAST_SET, hEvent, TRUE) != ERROR_SUCCESS)
+            if (RegNotifyChangeKeyValue(steamKey, FALSE, REG_NOTIFY_CHANGE_LAST_SET, changeEvent, TRUE) != ERROR_SUCCESS)
                 break;
 
-            if (WaitForSingleObject(hEvent, bParked ? 1000 : INFINITE) == WAIT_TIMEOUT)
+            if (WaitForSingleObject(changeEvent, helpersThrottled ? 1000 : INFINITE) == WAIT_TIMEOUT)
             {
-                for (DWORD i = {}; i < cParked; i++)
-                    SetProcessWorkingSetSize(hParked[i], (SIZE_T)-1, (SIZE_T)-1);
+                for (DWORD index = 0; index < throttledProcessCount; index++)
+                    SetProcessWorkingSetSize(throttledProcesses[index], (SIZE_T)-1, (SIZE_T)-1);
                 continue;
             }
 #endif
-            BOOL _ = FALSE;
-            RegGetValueW(hKey, NULL, L"RunningAppID", RRF_RT_REG_DWORD, NULL, (PVOID)&_, &((DWORD){sizeof(BOOL)}));
+            BOOL isGameRunning = FALSE;
+            DWORD valueSize = sizeof(isGameRunning);
+            RegGetValueW(
+                steamKey,
+                NULL,
+                L"RunningAppID",
+                RRF_RT_REG_DWORD,
+                NULL,
+                (PVOID)&isGameRunning,
+                &valueSize
+            );
 
-            // re-sweep every time steam says an app is running, not just the first time we
-            // notice. games with their own pre-launch menu (settings, server browser,
-            // whatever) make steam flip RunningAppID off and back on during the handoff to
-            // the real game, and if that happens fast enough we only get woken once, after
-            // it's already back on, looking like nothing changed. re-parking unconditionally
-            // here means that wakeup still catches and re-kills (or re-trims) whatever steam
-            // brought back during the gap, instead of only acting the first time we see the
-            // app turn on
-            if (_)
+            if (isGameRunning)
             {
+                DisableSteamOverlay();
 #ifdef KILL_MODE
-                if (!bParked)
-                    SuspendThread(hThread);
+                if (!helpersThrottled)
+                    SuspendThread(steamThread);
 #endif
-                for (DWORD i = {}; i < cParked; i++)
-                    CloseHandle(hParked[i]);
-                cParked = ParkDescendants(hParked);
-                bParked = TRUE;
+                for (DWORD index = 0; index < throttledProcessCount; index++)
+                    CloseHandle(throttledProcesses[index]);
+                throttledProcessCount = ThrottleSteamHelpers(throttledProcesses);
+                helpersThrottled = TRUE;
             }
-            else if (bParked)
+            else if (helpersThrottled)
             {
 #ifdef KILL_MODE
-                ResumeThread(hThread);
+                ResumeThread(steamThread);
 #endif
-                for (DWORD i = {}; i < cParked; i++)
+                for (DWORD index = 0; index < throttledProcessCount; index++)
                 {
-                    Unpark(hParked[i]);
-                    CloseHandle(hParked[i]);
+                    RestoreSteamHelper(throttledProcesses[index]);
+                    CloseHandle(throttledProcesses[index]);
                 }
-                cParked = 0;
-                bParked = FALSE;
+                throttledProcessCount = 0;
+                helpersThrottled = FALSE;
             }
         }
-        RegCloseKey(hKey);
+        RegCloseKey(steamKey);
     }
     return EXIT_SUCCESS;
 }
 
-// fires for every window steam.exe creates. we only care about the moment the real steam
-// window shows up (vguiPopupWindow with an actual title, not one of the dozens of throwaway
-// popups steam spawns constantly), that's our signal steam is up and we can start watching it.
-// this has to stay quick and return promptly, see the comment on MonitorProc above for why
-static VOID CALLBACK WinEventProc(HWINEVENTHOOK hWinEventHook, DWORD event, HWND hwnd, LONG idObject, LONG idChild,
-                                  DWORD dwEventThread, DWORD dwmsEventTime)
+static VOID CALLBACK SteamWindowEventProc(
+    HWINEVENTHOOK eventHook,
+    DWORD event,
+    HWND window,
+    LONG objectId,
+    LONG childId,
+    DWORD eventThreadId,
+    DWORD eventTime
+)
 {
-    WCHAR szClassName[16] = {};
-    GetClassNameW(hwnd, szClassName, 16);
+    (VOID)eventHook;
+    (VOID)event;
+    (VOID)objectId;
+    (VOID)childId;
+    (VOID)eventTime;
 
-    if (CompareStringOrdinal(L"vguiPopupWindow", -1, szClassName, -1, FALSE) != CSTR_EQUAL ||
-        GetWindowTextLengthW(hwnd) < 1)
+    WCHAR className[16] = {0};
+    GetClassNameW(window, className, 16);
+
+    if (CompareStringOrdinal(L"vguiPopupWindow", -1, className, -1, FALSE) != CSTR_EQUAL ||
+        GetWindowTextLengthW(window) < 1)
         return;
 
-    CloseHandle(CreateThread(NULL, 0, ThreadProc, (LPVOID)FALSE, 0, NULL));
-    CloseHandle(CreateThread(NULL, 0, MonitorProc, (LPVOID)(ULONG_PTR)dwEventThread, 0, NULL));
+    if (!InterlockedCompareExchange(&g_overlayWorkerStarted, 1, 0))
+    {
+        HANDLE overlayThread = CreateThread(NULL, 0, DisableSteamOverlayWorker, NULL, 0, NULL);
+        if (overlayThread)
+            CloseHandle(overlayThread);
+        else
+            InterlockedExchange(&g_overlayWorkerStarted, 0);
+    }
+
+    if (!InterlockedCompareExchange(&g_trayThreadStarted, 1, 0))
+    {
+        HANDLE trayThread = CreateThread(NULL, 0, RunTrayWindow, NULL, 0, NULL);
+        if (trayThread)
+            CloseHandle(trayThread);
+        else
+            InterlockedExchange(&g_trayThreadStarted, 0);
+    }
+
+    if (!InterlockedCompareExchange(&g_monitorThreadStarted, 1, 0))
+    {
+        HANDLE monitorThread = CreateThread(NULL, 0, MonitorSteamState, (LPVOID)(ULONG_PTR)eventThreadId, 0, NULL);
+        if (monitorThread)
+            CloseHandle(monitorThread);
+        else
+            InterlockedExchange(&g_monitorThreadStarted, 0);
+    }
 }
 
-static DWORD WINAPI ThreadProc(LPVOID lpParameter)
+static DWORD WINAPI InitializeEventMonitoring(LPVOID lpParameter)
 {
-    if (lpParameter)
-        SetWinEventHook(EVENT_OBJECT_CREATE, EVENT_OBJECT_CREATE, NULL, WinEventProc, GetCurrentProcessId(), (DWORD){},
-                        WINEVENT_OUTOFCONTEXT);
-    else
-        CreateWindowExW(
-            WS_EX_LEFT | WS_EX_LTRREADING,
-            (LPCWSTR)(ULONG_PTR)RegisterClassW(&((WNDCLASSW){
-                .lpszClassName = L" ", .hInstance = GetModuleHandleW(NULL), .lpfnWndProc = (WNDPROC)WndProc})),
-            NULL, WS_OVERLAPPED, 0, 0, 0, 0, NULL, NULL, GetModuleHandleW(NULL), NULL);
+    (VOID)lpParameter;
 
-    MSG _ = {};
-    while (GetMessageW(&_, NULL, (UINT){}, (UINT){}))
+    HWINEVENTHOOK eventHook = SetWinEventHook(
+        EVENT_OBJECT_CREATE,
+        EVENT_OBJECT_CREATE,
+        NULL,
+        SteamWindowEventProc,
+        GetCurrentProcessId(),
+        0,
+        WINEVENT_OUTOFCONTEXT
+    );
+
+    if (!eventHook)
+        return EXIT_FAILURE;
+
+    MSG message = {0};
+
+    while (GetMessageW(&message, NULL, 0, 0) > 0)
     {
-        TranslateMessage(&_);
-        DispatchMessageW(&_);
+        TranslateMessage(&message);
+        DispatchMessageW(&message);
+    }
+
+    UnhookWinEvent(eventHook);
+    return EXIT_SUCCESS;
+}
+
+static DWORD WINAPI RunTrayWindow(LPVOID lpParameter)
+{
+    (VOID)lpParameter;
+
+    WNDCLASSW windowClass = {0};
+    windowClass.lpszClassName = L" ";
+    windowClass.hInstance = GetModuleHandleW(NULL);
+    windowClass.lpfnWndProc = (WNDPROC)TrayWindowProc;
+    ATOM classAtom = RegisterClassW(&windowClass);
+
+    CreateWindowExW(
+        WS_EX_LEFT | WS_EX_LTRREADING,
+        (LPCWSTR)(ULONG_PTR)classAtom,
+        NULL,
+        WS_OVERLAPPED,
+        0,
+        0,
+        0,
+        0,
+        NULL,
+        NULL,
+        GetModuleHandleW(NULL),
+        NULL
+    );
+
+    MSG message = {0};
+    while (GetMessageW(&message, NULL, 0, 0) > 0)
+    {
+        TranslateMessage(&message);
+        DispatchMessageW(&message);
     }
     return EXIT_SUCCESS;
 }
 
-// steam.exe isn't the only thing in its own install directory that can end up probing for
-// umpdc.dll through the same search order trick we're relying on. steamwebhelper.exe lives
-// right there too, so without this check every single webhelper process would also load us
-// and spin up its own copy of all this, watching itself for no reason
-static BOOL IsSteamExe(VOID)
+static BOOL IsSteamExecutable(VOID)
 {
-    WCHAR path[MAX_PATH];
-    DWORD len = GetModuleFileNameW(NULL, path, MAX_PATH);
-    if (!len || len >= MAX_PATH)
+    WCHAR modulePath[MAX_PATH];
+    DWORD pathLength = GetModuleFileNameW(NULL, modulePath, MAX_PATH);
+    if (!pathLength || pathLength >= MAX_PATH)
         return FALSE;
 
-    WCHAR *name = path;
-    for (WCHAR *p = path; *p; p++)
-        if (*p == L'\\')
-            name = p + 1;
+    WCHAR *fileName = modulePath;
+    for (WCHAR *character = modulePath; *character; character++)
+    {
+        if (*character == L'\\')
+            fileName = character + 1;
+    }
 
-    return CompareStringOrdinal(name, -1, L"steam.exe", -1, TRUE) == CSTR_EQUAL;
+    return CompareStringOrdinal(fileName, -1, L"steam.exe", -1, TRUE) == CSTR_EQUAL;
 }
 
-// this is why the output has to be named umpdc.dll. steam.exe probes for the real umpdc.dll
-// (a system32 power management dll it doesn't actually need) using the normal windows dll
-// search order, which checks the app's own directory first. drop our dll there under that
-// name and steam loads this instead, no hooking or injection required
-//
-// built with -nostdlib so there's no CRT to initialize, which means DllMainCRTStartup is both
-// our DllMain and our actual entry point. keep this fast and non-blocking, loader lock rules
-// still apply same as any other DllMain
 BOOL WINAPI DllMainCRTStartup(HINSTANCE hLibModule, DWORD dwReason, LPVOID lpReserved)
 {
     if (dwReason == DLL_PROCESS_ATTACH)
     {
         DisableThreadLibraryCalls(hLibModule);
-        if (IsSteamExe())
-            CloseHandle(CreateThread(NULL, 0, ThreadProc, (LPVOID)TRUE, 0, NULL));
+        if (IsSteamExecutable())
+        {
+            HANDLE monitorThread = CreateThread(NULL, 0, InitializeEventMonitoring, NULL, 0, NULL);
+            if (monitorThread)
+                CloseHandle(monitorThread);
+        }
+    }
+    else if (dwReason == DLL_PROCESS_DETACH)
+    {
+        RestoreSteamOverlay();
     }
     return TRUE;
 }
