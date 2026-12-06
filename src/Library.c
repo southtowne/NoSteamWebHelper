@@ -190,16 +190,20 @@ static VOID RestoreSteamHelper(HANDLE process)
 
 #endif
 
+static volatile LONG g_trayThreadStarted;
+static volatile LONG g_monitorThreadStarted;
+
+#ifdef KILL_MODE
+
 #define OVERLAY_FILES 2
 
+// Rename both renderer architectures to prevent games from loading them.
 static const WCHAR *const g_overlayFiles[OVERLAY_FILES] = {
     L"GameOverlayRenderer.dll",
     L"GameOverlayRenderer64.dll"
 };
 static volatile LONG g_overlayFilesMoved[OVERLAY_FILES];
 static volatile LONG g_overlayWorkerStarted;
-static volatile LONG g_trayThreadStarted;
-static volatile LONG g_monitorThreadStarted;
 
 static BOOL BuildOverlayPath(WCHAR *destination, DWORD capacity, const WCHAR *fileName)
 {
@@ -303,6 +307,8 @@ static DWORD WINAPI DisableSteamOverlayWorker(LPVOID lpParameter)
     DisableSteamOverlay();
     return EXIT_SUCCESS;
 }
+
+#endif
 
 static DWORD ThrottleSteamHelpers(HANDLE *throttledProcesses)
 {
@@ -449,7 +455,9 @@ static DWORD WINAPI MonitorSteamState(LPVOID lpParameter)
 
             if (isGameRunning)
             {
+#ifdef KILL_MODE
                 DisableSteamOverlay();
+#endif
 #ifdef KILL_MODE
                 if (!helpersThrottled)
                     SuspendThread(steamThread);
@@ -501,6 +509,7 @@ static VOID CALLBACK SteamWindowEventProc(
         GetWindowTextLengthW(window) < 1)
         return;
 
+#ifdef KILL_MODE
     if (!InterlockedCompareExchange(&g_overlayWorkerStarted, 1, 0))
     {
         HANDLE overlayThread = CreateThread(NULL, 0, DisableSteamOverlayWorker, NULL, 0, NULL);
@@ -509,6 +518,7 @@ static VOID CALLBACK SteamWindowEventProc(
         else
             InterlockedExchange(&g_overlayWorkerStarted, 0);
     }
+#endif
 
     if (!InterlockedCompareExchange(&g_trayThreadStarted, 1, 0))
     {
@@ -621,9 +631,11 @@ BOOL WINAPI DllMainCRTStartup(HINSTANCE hLibModule, DWORD dwReason, LPVOID lpRes
                 CloseHandle(monitorThread);
         }
     }
+#ifdef KILL_MODE
     else if (dwReason == DLL_PROCESS_DETACH)
     {
         RestoreSteamOverlay();
     }
+#endif
     return TRUE;
 }
