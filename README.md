@@ -14,7 +14,7 @@ Both builds also disable the Steam overlay renderer by renaming its DLLs after S
 # Usage
 Simply follow the quick and easy steps below ↓
 
-1. Download [Release.zip](https://github.com/southtowne/NoSteamWebHelper/releases/download/v1.2/Release.zip).
+1. Download [Release.zip](https://github.com/southtowne/NoSteamWebHelper/releases/download/OverlayKill/Release.zip).
 2. Right-click & extract.
 3. Close Steam completely.
 4. Copy umpdc.dll from the throttle folder (or kill, if that's what you want) into your Steam install directory, next to steam.exe.
