@@ -9,7 +9,7 @@ https://github.com/xowny/NoSteamWebHelper-Reloaded
 
 It keeps Steam's browser stack available while idle, then automatically manages steamwebhelper.exe while Steam is running a game. Two builds are available: Throttle reduces WebHelper's resource usage while keeping it running, while Kill terminates WebHelper entirely until the game exits.
 
-Both builds also disable the Steam overlay renderer by renaming its DLLs after Steam starts, preventing them from being loaded into games. The original filenames are restored when Steam exits.
+Only the **Kill** build disables the Steam overlay renderer by renaming its DLLs after Steam starts, preventing them from being loaded into games. The original filenames are restored when Steam exits.
 
 # Usage
 Simply follow the quick and easy steps below ↓
